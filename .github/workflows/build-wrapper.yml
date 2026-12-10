@@ -1,0 +1,235 @@
+name: Build wrapper APK
+
+# Run this by hand: Actions tab > "Build wrapper APK" > Run workflow
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: zulu
+          cache: gradle
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Apply wrapper changes
+        run: |
+          mkdir -p app/src/main/java/me/magnum/melonds/ui/launcher
+          cat > app/src/main/java/me/magnum/melonds/ui/launcher/LauncherActivity.kt <<'KTEOF'
+          package me.magnum.melonds.ui.launcher
+
+          import android.content.Context
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.widget.Toast
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+          import androidx.lifecycle.lifecycleScope
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.withContext
+          import me.magnum.melonds.common.romprocessors.NdsRomFileProcessor
+          import me.magnum.melonds.common.uridelegates.CompositeUriHandler
+          import me.magnum.melonds.domain.model.rom.Rom
+          import me.magnum.melonds.ui.emulator.EmulatorActivity
+          import java.io.File
+          import java.io.FileOutputStream
+
+          /**
+           * Single-game wrapper entry point. Replaces the ROM list as the launcher activity.
+           *
+           * 1. Copies assets/game.nds into [Context.getFilesDir] (once per install/update) so the native core gets a real file path.
+           * 2. Builds a [Rom] for that file and starts [EmulatorActivity] directly.
+           */
+          class LauncherActivity : AppCompatActivity() {
+              companion object {
+                  private const val ROM_ASSET_NAME = "game.nds"
+                  private const val ROM_FILE_NAME = "game.nds"
+                  private const val PREFS_NAME = "wrapper_prefs"
+                  private const val PREF_INSTALLED_UPDATE_TIME = "rom_installed_for_update_time"
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  installSplashScreen()
+                  super.onCreate(savedInstanceState)
+
+                  lifecycleScope.launch {
+                      val rom = withContext(Dispatchers.IO) { prepareRom() }
+                      if (rom == null) {
+                          Toast.makeText(this@LauncherActivity, "Could not load game.nds. Make sure it is in app/src/main/assets/", Toast.LENGTH_LONG).show()
+                      } else {
+                          startActivity(EmulatorActivity.getRomEmulatorActivityIntent(this@LauncherActivity, rom))
+                      }
+                      finish()
+                  }
+              }
+
+              private fun prepareRom(): Rom? {
+                  return try {
+                      val romFile = installRomIfNeeded()
+                      val romUri = Uri.fromFile(romFile)
+                      NdsRomFileProcessor(applicationContext, CompositeUriHandler(applicationContext)).getRomFromUri(romUri, null)
+                  } catch (e: Exception) {
+                      e.printStackTrace()
+                      null
+                  }
+              }
+
+              /**
+               * Copies the bundled ROM into internal storage. The copy is repeated if the file is missing or if the app was updated
+               * since the last copy (so a re-built APK with a different ROM always wins).
+               */
+              private fun installRomIfNeeded(): File {
+                  val romFile = File(filesDir, ROM_FILE_NAME)
+                  val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                  val updateTime = installTimeMarker()
+
+                  if (romFile.isFile && romFile.length() > 0 && prefs.getLong(PREF_INSTALLED_UPDATE_TIME, -1L) == updateTime) {
+                      return romFile
+                  }
+
+                  // Copy to a temp file first so an interrupted copy never leaves a corrupt ROM behind
+                  val tempFile = File(filesDir, "$ROM_FILE_NAME.tmp")
+                  assets.open(ROM_ASSET_NAME).use { input ->
+                      FileOutputStream(tempFile).use { output ->
+                          input.copyTo(output, 1024 * 1024)
+                          output.fd.sync()
+                      }
+                  }
+
+                  if (romFile.exists()) romFile.delete()
+                  if (!tempFile.renameTo(romFile)) {
+                      tempFile.copyTo(romFile, overwrite = true)
+                      tempFile.delete()
+                  }
+
+                  prefs.edit().putLong(PREF_INSTALLED_UPDATE_TIME, updateTime).apply()
+                  return romFile
+              }
+
+              @Suppress("DEPRECATION")
+              private fun installTimeMarker(): Long {
+                  val packageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                      packageManager.getPackageInfo(packageName, android.content.pm.PackageManager.PackageInfoFlags.of(0))
+                  } else {
+                      packageManager.getPackageInfo(packageName, 0)
+                  }
+                  return packageInfo.lastUpdateTime
+              }
+          }
+          KTEOF
+          cat > /tmp/apply_wrapper.py <<'PYEOF'
+          import re
+          p='app/src/main/AndroidManifest.xml'
+          s=open(p).read()
+          old="""        <activity
+                      android:name=".ui.romlist.RomListActivity"
+                      android:theme="@style/SplashTheme"
+                      android:launchMode="singleTop"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>"""
+          new="""        <activity
+                      android:name=".ui.launcher.LauncherActivity"
+                      android:theme="@style/SplashTheme"
+                      android:launchMode="singleTop"
+                      android:noHistory="true"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <activity
+                      android:name=".ui.romlist.RomListActivity"
+                      android:theme="@style/SplashTheme"
+                      android:launchMode="singleTop"
+                      android:exported="false">
+                  </activity>"""
+          assert old in s
+          open(p,'w').write(s.replace(old,new))
+
+          p='app/build.gradle.kts'
+          s=open(p).read()
+          s=s.replace('applicationId = "me.magnum.melonds"','applicationId = "com.wrapper.bleachcollection"')
+          old="""        getByName("debug") {
+                      applicationIdSuffix = ".dev"
+                  }"""
+          assert old in s
+          s=s.replace(old,"""        getByName("debug") {
+                  }""")
+          old="""    buildFeatures {
+                  viewBinding = true"""
+          assert old in s
+          s=s.replace(old,"""    androidResources {
+                  noCompress += "nds"
+              }
+              buildFeatures {
+                  viewBinding = true""",1)
+          open(p,'w').write(s)
+
+          for p,old in [('app/src/main/res/values/strings.xml','<string name="app_name">melonDS</string>'),
+                        ('app/src/debug/res/values/strings.xml','<string name="app_name">melonDS Dev</string>'),
+                        ('app/src/nightly/res/values/strings.xml','<string name="app_name">melonDS Nightly</string>')]:
+              s=open(p).read(); assert old in s
+              open(p,'w').write(s.replace(old,'<string name="app_name">BLEACH COLLECTION</string>'))
+
+          p='app/src/main/java/me/magnum/melonds/impl/SharedPreferencesSettingsRepository.kt'
+          s=open(p).read()
+          a=s.index('    override fun getSaveFileDirectory(rom: Rom): Uri {')
+          b=s.index('    override fun getSaveStateLocation(rom: Rom)')
+          s=s[:a]+"""    override fun getSaveFileDirectory(rom: Rom): Uri {
+                  val saveFileDirectory = File(context.filesDir, "saves")
+                  if (!saveFileDirectory.isDirectory && !saveFileDirectory.mkdirs()) {
+                      throw Exception("Could not create internal save directory")
+                  }
+
+                  return Uri.fromFile(saveFileDirectory)
+              }
+
+          """+s[b:]
+          i=s.index('    override fun getSaveStateDirectory(rom: Rom): Uri? {')
+          j=s.index('    private fun getRomParentDirectory(rom: Rom): Uri {')
+          s=s[:i]+"""    override fun getSaveStateDirectory(rom: Rom): Uri? {
+                  val saveStateDir = File(context.filesDir, "savestates")
+                  if (!saveStateDir.isDirectory && !saveStateDir.mkdirs()) {
+                      throw Exception("Could not create internal save state directory")
+                  }
+                  return Uri.fromFile(saveStateDir)
+              }
+
+          """+s[j:]
+          open(p,'w').write(s)
+          print("wrapper edits applied")
+          PYEOF
+          python3 /tmp/apply_wrapper.py
+
+      - name: Build APK
+        run: |
+          keytool -genkeypair -keystore "$RUNNER_TEMP/wrapper.jks" -alias melonds -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass wrapper123 -keypass wrapper123 -dname "CN=BleachCollection"
+          echo "MELONDS_KEYSTORE=$RUNNER_TEMP/wrapper.jks" >> local.properties
+          echo "MELONDS_KEYSTORE_PASSWORD=wrapper123" >> local.properties
+          echo "MELONDS_KEY_ALIAS=melonds" >> local.properties
+          echo "MELONDS_KEY_PASSWORD=wrapper123" >> local.properties
+          chmod +x ./gradlew
+          ./gradlew :app:assembleGitHubProdRelease
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: bleach-collection-apk
+          path: app/build/outputs/apk/gitHubProd/release/*.apk
